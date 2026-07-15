@@ -1,0 +1,69 @@
+name: schism-test-corie
+
+resources:
+  cpus: 40+
+  memory: 64+
+  disk_size: 100
+  image_id: docker:ubuntu:22.04
+  use_spot: false
+
+num_nodes: 1
+
+envs:
+  SCHISM_BRANCH: master
+  NPROC: "40"
+  RNDAY_OVERRIDE: ""
+
+setup: |
+  sudo apt-get update -qy
+  sudo apt-get install -qy build-essential gfortran cmake git python3 python-is-python3 \
+      subversion ca-certificates \
+      libmpich-dev libmetis-dev libnetcdf-dev libnetcdff-dev libparmetis-dev
+
+  # --- SCHISM source ---
+  if [ ! -d ~/schism ]; then
+    git clone --branch ${SCHISM_BRANCH} --depth 1 https://github.com/schism-dev/schism.git ~/schism
+  fi
+
+  # --- Build (mirrors schism-dev/schism's own Dockerfile) ---
+  # NOTE: BLD_STANDALONE/BUILD_TOOLS must be forced via -D: SCHISM's own
+  # CMakeLists.txt calls its define_opt(name, doc, default) macro with
+  # arguments in the wrong order for these two flags, which makes them
+  # silently cache as OFF (and skip building the Driver/ dir, i.e. no
+  # `pschism` target) unless overridden explicitly here.
+  cmake -S ~/schism/src -B ~/schism/build \
+      -DOLDIO=ON -DTVD_LIM=SB -DBLD_STANDALONE=ON -DBUILD_TOOLS=ON
+  make -C ~/schism/build -j"$(nproc)" pschism
+
+  # --- Test case data (SVN export, single subdirectory only) ---
+  # NOTE: columbia.vims.edu's TLS cert is currently expired server-side,
+  # so the trust list must include "expired" (not just "unknown-ca").
+  if [ ! -d ~/Test_CORIE ]; then
+    svn export --force \
+        --trust-server-cert-failures=unknown-ca,expired,cn-mismatch,other \
+        https://columbia.vims.edu/schism/schism_verification_tests/Test_CORIE \
+        ~/Test_CORIE
+  fi
+
+run: |
+  cd ~/Test_CORIE
+  # SCHISM's build tags its own executable name (e.g.
+  # pschism_OLDIO_BLD_STANDALONE_BUILD_TOOLS_TVD-SB); grab whichever was built.
+  cp ~/schism/build/bin/pschism_* ./pschism
+
+  if [ -n "${RNDAY_OVERRIDE}" ]; then
+    sed -i "s/rnday *=.*/rnday = ${RNDAY_OVERRIDE}/" param.nml
+    echo "Overriding rnday to ${RNDAY_OVERRIDE} for a shortened run"
+  fi
+
+  mkdir -p outputs
+  # --use-hwthread-cpus: c-family instances are 2 threads/core, so NPROC=40
+  # exceeds OpenMPI's default physical-core slot count on e.g. a 48-vCPU/24-core VM.
+  mpirun --allow-run-as-root --use-hwthread-cpus -np "${NPROC}" ./pschism > run.log 2>&1
+  echo "----- run.log tail -----"
+  tail -20 run.log
+  # SCHISM writes its own log to outputs/mirror.out (not stdout) -- that's
+  # the real place to check for the completion message.
+  echo "----- outputs/mirror.out tail -----"
+  tail -20 outputs/mirror.out
+  grep -q "Run completed successfully" outputs/mirror.out && echo "SCHISM_RUN_OK" || echo "SCHISM_RUN_FAILED"
