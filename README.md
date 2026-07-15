@@ -18,7 +18,8 @@ sky launch -y -c schism-corie schism-corie.yaml --env RNDAY_OVERRIDE=1
 # Full 28-day run (reuses the cached build/data via sky exec)
 sky exec schism-corie schism-corie.yaml --env RNDAY_OVERRIDE=28
 
-# Retrieve results, then tear down
+# Retrieve results (see "Retrieving output data" below for the S3 route
+# used when output is too large to pull to a laptop), then tear down
 rsync -avz schism-corie:~/Test_CORIE/outputs/ ./outputs/
 sky down schism-corie
 ```
@@ -50,16 +51,52 @@ These were found by actually running the pipeline, not just reading docs:
    options, e.g. `pschism_OLDIO_BLD_STANDALONE_BUILD_TOOLS_TVD-SB` — the
    CMake *target* is `pschism`, but the *binary* is not. `run:` copies via
    `pschism_*` glob rather than a literal name.
-2. **`columbia.vims.edu`'s TLS cert is expired server-side** (not a local
+3. **`columbia.vims.edu`'s TLS cert is expired server-side** (not a local
    CA-trust issue). `svn export` needs
    `--trust-server-cert-failures=unknown-ca,expired,cn-mismatch,other`.
-3. **`mpirun` needs `--use-hwthread-cpus`** on 2-threads-per-core cloud
+4. **`mpirun` needs `--use-hwthread-cpus`** on 2-threads-per-core cloud
    instances (e.g. `c6i.12xlarge` = 24 physical cores / 48 vCPUs) — OpenMPI's
    default slot count is physical cores, so `-np 40` exceeds it without this
    flag.
-4. **SCHISM writes its own log to `outputs/mirror.out`**, not stdout —
+5. **SCHISM writes its own log to `outputs/mirror.out`**, not stdout —
    check that file (not the `run:` block's captured stdout) for the
    `Run completed successfully` message.
+
+## Retrieving output data (when it's too big to pull to a laptop)
+
+`OLDIO` output (one raw file per MPI rank per output interval) runs large —
+a single 28-day `Test_CORIE` run produced ~59GB, not a size you want to pull
+over `rsync` to a modest laptop. `scripts/` has a small, reusable pipeline
+for staging it into S3 directly from the cluster instead, using a scoped
+IAM instance role rather than any long-lived credentials:
+
+```bash
+INSTANCE_ID=$(aws ec2 describe-instances --region us-east-1 \
+  --filters "Name=tag:ray-cluster-name,Values=schism-corie*" "Name=instance-state-name,Values=running" \
+  --query "Reservations[].Instances[].InstanceId" --output text)
+
+aws s3 mb s3://<your-bucket-name> --region us-east-1
+
+# Attaches a bucket-scoped role, swaps it onto the cluster, and raises the
+# VM's IMDS hop-limit 1 -> 2 (see script comments for why). Prints the
+# original association ID and profile name -- save both for the revert step.
+./scripts/create-s3-upload-role.sh <your-bucket-name> "$INSTANCE_ID"
+
+./scripts/upload-outputs-to-s3.sh schism-corie <your-bucket-name>
+
+# Restore the cluster's original instance profile, drop the hop-limit back
+# to 1, and delete the temporary role.
+./scripts/revert-s3-upload-role.sh <association-id> <original-profile-name> "$INSTANCE_ID"
+```
+
+**Gotcha this works around:** SkyPilot syncs your entire local
+`~/.aws/credentials` (every profile you have configured, not just the active
+one) to the cluster. Those static keys are checked *before* the instance
+role in the default AWS credential chain — if a `[default]` profile with
+stale/invalid keys exists there, it silently shadows a perfectly good
+instance role and every `aws` call on the cluster fails with
+`InvalidClientTokenId`, which looks like a role/permissions problem but
+isn't one. `upload-outputs-to-s3.sh` moves that file aside before syncing.
 
 ## Validation
 
