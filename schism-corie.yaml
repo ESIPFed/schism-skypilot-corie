@@ -20,13 +20,25 @@ num_nodes: 1
 
 envs:
   SCHISM_BRANCH: master
-  NPROC: "40"
+  # Total MPI ranks. With scribed I/O (OLDIO=OFF) some ranks are dedicated
+  # "scribes" that do output instead of compute -- see NSCRIBES below.
+  NPROC: "48"
+  # Scribed I/O needs >= (# enabled 3D outputs, vectors counting as 2) + 1
+  # dedicated output ranks, passed as a trailing arg to pschism itself, e.g.
+  # `pschism 8`. Test_CORIE's default param.nml enables 5 3D scalars + 1 3D
+  # vector (=2) + 1 for the 2D bundle = 8 minimum; compute gets NPROC-NSCRIBES.
+  NSCRIBES: "8"
   RNDAY_OVERRIDE: ""
   BUCKET: schism-corie-output-097532040392
   # Leave empty to auto-generate a unique, timestamped prefix per run (see
   # run: below). Only set this explicitly if you deliberately want repeated
   # runs to land in the same S3 path.
   RUN_TAG: ""
+  # 0: legacy OLDIO output only, no UGRID metadata.
+  # 1: 3D outputs embed full UGRID mesh data (larger files).
+  # 2: 3D outputs reference the mesh data already in out2d_*.nc (smaller).
+  # Only takes effect when built with OLDIO=OFF (see setup: below).
+  IOF_UGRID: "2"
 
 setup: |
   sudo apt-get update -qy
@@ -45,8 +57,12 @@ setup: |
   # arguments in the wrong order for these two flags, which makes them
   # silently cache as OFF (and skip building the Driver/ dir, i.e. no
   # `pschism` target) unless overridden explicitly here.
+  # NOTE: OLDIO=OFF enables "scribed I/O" -- output is combined across ranks
+  # during the run itself (no combine_output11 post-processing step needed),
+  # and it's the only mode that can emit UGRID-compliant metadata (see
+  # IOF_UGRID below / param.nml's iof_ugrid).
   cmake -S ~/schism/src -B ~/schism/build \
-      -DOLDIO=ON -DTVD_LIM=SB -DBLD_STANDALONE=ON -DBUILD_TOOLS=ON
+      -DOLDIO=OFF -DTVD_LIM=SB -DBLD_STANDALONE=ON -DBUILD_TOOLS=ON
   make -C ~/schism/build -j"$(nproc)" pschism
 
   # --- Test case data (SVN export, single subdirectory only) ---
@@ -74,11 +90,25 @@ run: |
       echo "Overriding rnday to ${RNDAY_OVERRIDE} for a shortened run"
     fi
 
+    # Test_CORIE's shipped param.nml predates the iof_ugrid flag entirely
+    # (it's not in the &SCHOUT namelist at all), so it must be inserted, not
+    # just have its value swapped -- append before the last line (&SCHOUT's
+    # closing "/"). If a later version of the case data ships the line
+    # already (commented or not), fix it in place instead.
+    if grep -q "iof_ugrid" param.nml; then
+      sed -i -E "s/^\!?\s*iof_ugrid\s*=.*/  iof_ugrid = ${IOF_UGRID}/" param.nml
+    else
+      sed -i "\$ i\\  iof_ugrid = ${IOF_UGRID}" param.nml
+    fi
+
     mkdir -p outputs
-    # --use-hwthread-cpus: c-family instances are 2 threads/core, so NPROC=40
+    # --use-hwthread-cpus: c-family instances are 2 threads/core, so NPROC=48
     # exceeds OpenMPI's default physical-core slot count on e.g. a 48-vCPU/24-core VM.
     # --allow-run-as-root: harmless no-op when not actually running as root.
-    mpirun --allow-run-as-root --use-hwthread-cpus -np "${NPROC}" ./pschism > run.log 2>&1
+    # Trailing arg to pschism (NSCRIBES): required by scribed I/O (OLDIO=OFF)
+    # -- reserves that many of the NPROC ranks as dedicated output "scribes"
+    # instead of compute ranks.
+    mpirun --allow-run-as-root --use-hwthread-cpus -np "${NPROC}" ./pschism "${NSCRIBES}" > run.log 2>&1
     echo "----- run.log tail -----"
     tail -20 run.log
     # SCHISM writes its own log to outputs/mirror.out (not stdout) -- that's
