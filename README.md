@@ -2,8 +2,11 @@
 
 Runs the SCHISM ocean model's `Test_CORIE` example (Columbia River estuary,
 28-day real-tide/atmospheric-forcing hindcast) on a single cloud VM via
-[SkyPilot](https://skypilot.co), building SCHISM from source, and uploads
-its own output to S3 as part of the run.
+[SkyPilot](https://skypilot.co), building SCHISM from source with UGRID-compliant
+output, and uploads its own output to S3 as part of the run. A separate
+post-processing script turns that S3 output into a queryable virtual
+[Icechunk](https://icechunk.io) store, explored in a notebook with `xarray` +
+`xugrid` + `hvplot`.
 
 ## One-time setup
 
@@ -33,6 +36,15 @@ sky exec schism-corie schism-corie.yaml --env RNDAY_OVERRIDE=28
 # this does"). Tear down when done -- though the cluster also auto-tears
 # itself down after 30 idle minutes regardless (see below).
 sky down schism-corie
+
+# Post-processing (run locally, not on the cluster): turn that run's S3
+# output into a virtual Icechunk store -- no data copied, just byte-range
+# references. Needs its own deps: pip install virtualizarr icechunk obstore
+# obspec-utils xarray boto3
+AWS_PROFILE=<profile> python3 scripts/build_virtual_icechunk.py \
+    --bucket schism-corie-output-097532040392 --tag <RUN_TAG from the sync log>
+
+# Then explore it: notebooks/explore_icechunk.ipynb (xarray + xugrid + hvplot)
 ```
 
 ## What this does
@@ -54,9 +66,11 @@ sky down schism-corie
   unnecessary compute) simply because nobody remembered `sky down`.
 - `setup:` installs build deps via apt, clones
   [schism-dev/schism](https://github.com/schism-dev/schism), builds `pschism`
-  with CMake, and pulls the `Test_CORIE` test case data via `svn export`.
-- `run:` copies the built executable, optionally shortens `rnday` for a
-  smoke test, runs `mpirun ... ./pschism`, and then syncs `outputs/` to a
+  with CMake using **scribed I/O** (`-DOLDIO=OFF`), and pulls the `Test_CORIE`
+  test case data via `svn export`.
+- `run:` inserts `iof_ugrid = 2` into `param.nml` (see "UGRID output" below),
+  copies the built executable, optionally shortens `rnday` for a smoke test,
+  runs `mpirun ... ./pschism <NSCRIBES>`, and then syncs `outputs/` to a
   **per-run** S3 prefix (timestamp + rnday, e.g.
   `outputs/20260716T012233Z-rnday1/`) using the instance's own role -- no
   separate upload step needed, and no risk of one run's sync overwriting
@@ -92,6 +106,62 @@ These were found by actually running the pipeline, not just reading docs:
 5. **SCHISM writes its own log to `outputs/mirror.out`**, not stdout —
    check that file (not the `run:` block's captured stdout) for the
    `Run completed successfully` message.
+6. **Scribed I/O (`OLDIO=OFF`) needs an explicit scribe-count argument**:
+   `mpirun -np NPROC ./pschism NSCRIBES`. `NSCRIBES` must be at least
+   (# enabled 3D outputs, with vector fields counting as 2) + 1 for the 2D
+   bundle -- too few and the run errors out; extra scribes just sit idle.
+   `envs.NSCRIBES` in `schism-corie.yaml` is set for Test_CORIE's default
+   `iof_hydro` selections; changing which variables are enabled means
+   recomputing this.
+7. **Test_CORIE's shipped `param.nml` predates the `iof_ugrid` flag
+   entirely** -- it's not in the `&SCHOUT` namelist at all, commented or
+   otherwise, so `run:` appends the line rather than trying to toggle an
+   existing one.
+8. **A bare `!` in a double-quoted `sed` pattern triggers bash history
+   expansion** under SkyPilot's task runner (`event not found`), even though
+   the script isn't interactive. Escape it as `\!`.
+
+## UGRID output and the virtual Icechunk store
+
+`iof_ugrid` is a `param.nml` flag, only meaningful under scribed I/O
+(`OLDIO=OFF`): `0` disables UGRID metadata, `1` embeds full mesh data in every
+3D output file, `2` (what this repo uses) has 3D files reference the mesh
+data already written once in `out2d_*.nc`. With it set, `out2d_*.nc` carries
+a proper `cf_role="mesh_topology"` variable, face/edge connectivity, and
+`Conventions: CF-1.12` -- verified directly against the actual output, not
+assumed from the flag's docstring.
+
+`scripts/build_virtual_icechunk.py` (run locally, **not** on the cluster --
+see Quick start) groups a run's per-variable NetCDF files (`out2d_*.nc`,
+`temperature_*.nc`, `salinity_*.nc`, etc. -- one file per variable per output
+stack), virtualizes each group with [VirtualiZarr](https://virtualizarr.readthedocs.io)
+(byte-range references, no data copied out of S3), merges all variables into
+one dataset, and commits it to an Icechunk repo at
+`s3://<bucket>/icechunk/<tag>/`. Two things worth knowing if you touch this
+script:
+- `xr.concat`'s default `data_vars="all"` stacks *every* data variable along
+  the concat dimension, including static grid/connectivity arrays that don't
+  vary between stacks and have no time dimension of their own -- giving them
+  a spurious extra dimension that `xugrid` then rejects. Fixed with
+  `data_vars="minimal"`.
+- Neither `obstore` nor `icechunk` read `AWS_PROFILE` or a shared credentials
+  file, and there's no EC2 instance-metadata endpoint to fall back to when
+  running this locally (as opposed to on the cluster, where the scoped
+  instance role Just Works). Credentials are resolved via `boto3.Session`
+  and passed through explicitly.
+
+`notebooks/explore_icechunk.ipynb` opens that Icechunk store with
+`xr.open_zarr` + `xu.UgridDataset`, and plots sample maps with
+`hvplot.xugrid`. One extra step in there: Test_CORIE's `hgrid.gr3` is
+authored in **Oregon State Plane North, NAD27, in meters** (per its own
+header) -- there's no separately-registered EPSG code for that exact
+zone/datum in meters (the standard code, EPSG:32026, is in US survey feet).
+Since PROJ's false easting/northing are always in meters regardless of
+`+units`, swapping `+units=us-ft` -> `+units=m` in EPSG:32026's proj4 string
+gives the same physical projection while matching the header. The notebook
+uses `xugrid`'s `Ugrid2d.set_crs`/`.ugrid.to_crs()` to actually reproject the
+grid topology (not just relabel the coordinate arrays) to lon/lat, which is
+what makes `geo=True`/basemap tiles work in the plots.
 
 ## The IAM role (`scripts/setup-runner-role.sh` / `teardown-runner-role.sh`)
 
@@ -143,3 +213,13 @@ separate, unrelated ~49-hour idle stretch afterward (now prevented by
 `resources.autostop`) cost roughly $99 more and is not part of that figure.
 Output (~59GB, `OLDIO` per-rank NetCDF + hotstart files) is not committed to
 this repo; it lives in S3.
+
+**Note:** that 28-day validation predates the switch to scribed I/O
+(`OLDIO=OFF`) and UGRID output -- it was run under the now-retired `OLDIO=ON`
+configuration. The current `OLDIO=OFF`/`iof_ugrid=2` configuration has only
+been validated at 3-day scale (`rnday=3`, 2,880 steps) so far: run completed
+successfully, `out2d_1.nc` confirmed UGRID-compliant by direct inspection
+(`cf_role="mesh_topology"`, face/edge connectivity, `Conventions: CF-1.12`),
+and the resulting Icechunk store round-tripped real data correctly (checked
+actual `elevation`/`salinity` values through the virtual references, not just
+structure). It has not yet been re-run at the full 28-day scale.
