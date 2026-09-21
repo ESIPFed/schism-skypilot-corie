@@ -163,6 +163,22 @@ uses `xugrid`'s `Ugrid2d.set_crs`/`.ugrid.to_crs()` to actually reproject the
 grid topology (not just relabel the coordinate arrays) to lon/lat, which is
 what makes `geo=True`/basemap tiles work in the plots.
 
+### Public copy for browser viewers (gridlook)
+
+`scripts/publish_public_icechunk.py --tag <TAG>` (run with a profile that can
+write to the target bucket) copies the run's NetCDFs to
+`s3://esip-qhub-public/rsignell/schism-corie/<TAG>/` and builds an anonymous
+virtual Icechunk repo at `.../<TAG>.icechunk` (bucket is `us-west-2`). Versus the
+private store it adds real `SCHISM_hgrid_{node,edge,face}_{lon,lat}` variables
+(same Oregon North reprojection as above) and a `(nface, 3)`
+`SCHISM_hgrid_face_triangles` array, and repoints the `SCHISM_hgrid` mesh
+attributes at them -- gridlook needs degrees and 3-column triangle connectivity.
+The bucket's CORS must allow gridlook's origin. gridlook link:
+
+```
+https://feat-ugrid.gridlook.pages.dev/#https://esip-qhub-public.s3.amazonaws.com/rsignell/schism-corie/20260717T143705Z-rnday3.icechunk::varname=temperature::dimIndices_time=0::dimIndices_nSCHISM_vgrid_layers=53
+```
+
 ## The IAM role (`scripts/setup-runner-role.sh` / `teardown-runner-role.sh`)
 
 `setup-runner-role.sh <bucket-name>` is a one-time, idempotent step: it
