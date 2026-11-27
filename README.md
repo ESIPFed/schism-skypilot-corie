@@ -6,7 +6,9 @@ Runs the SCHISM ocean model's `Test_CORIE` example (Columbia River estuary,
 output, and uploads its own output to S3 as part of the run. A separate
 post-processing script turns that S3 output into a queryable virtual
 [Icechunk](https://icechunk.io) store, explored in a notebook with `xarray` +
-`xugrid` + `hvplot`.
+`xugrid` + `hvplot`. `notebooks/` also has mesh-generation notebooks for
+Western Australian domains (see the
+[mesh-generation section](#mesh-generation-and-analysis-notebooks-western-australia)).
 
 ## One-time setup
 
@@ -217,6 +219,32 @@ filenames, and `aws s3 sync` has no collision protection and nothing was
 using bucket versioning. The real 28-day output was unrecoverable. `run:`
 now writes to a unique, timestamped prefix per invocation specifically to
 make that impossible going forward.
+
+## Mesh-generation and analysis notebooks (Western Australia)
+
+`notebooks/` also holds notebooks from Ivica Janeković (UWA). They don't run
+as part of the Test_CORIE pipeline and expect their input data
+(shapefiles, bathymetry rasters, model output) in the working directory or at
+`/srv/data/GIS/` paths on his JupyterHub:
+
+- `make_mesh_SB.ipynb` -- Shark Bay mesh with OCSMesh + JIGSAW (`JigsawDriver`,
+  ocsmesh < 2): size function from the 250 m Australian bathymetry, coastline
+  refinement, subtidal-flow and Courant constraints, writes `Shark_bay.gr3`
+  plus the SCHISM `*.gr3`/`tvd.prop` inputs and a CFL check.
+- `make_mesh_SB_ocsmesh3.ipynb` -- the same notebook ported to **ocsmesh 3.0**
+  (Gmsh backend) and run locally, with outputs. Changes: `JigsawDriver` →
+  `MeshDriver(..., bnd_representation='adapt')`; `msh_t` fields →
+  `MeshData` (`.coords`, `.tria`, `.values`, `hfun.meshdata()`); and
+  `geom_main`'s CRS fixed to the UTM CRS its polygon is actually in. The
+  `'adapt'` setting matters: the default `'exact'` keeps every vertex of the
+  detailed coastline, which gave ~27k elements with an edge < 50 m (some
+  ~0 m) and a max CFL of 201 at dt = 60 s. With it: 100,144 nodes, CFL
+  0.61–7.1 (JIGSAW original: 85,641 nodes, 0.58–6.1). Runs in ~3 min in a
+  conda env with `ocsmesh=3.0 cartopy munch xarray scipy`.
+- `make_Swan_river_mesh.ipynb` -- Swan/Canning River (Perth) mesh with
+  OCSMesh + JIGSAW from merged bathymetry, LiDAR and DEM rasters.
+- `plot_results.ipynb` -- plots SCHISM `out2d_*.nc` output and station series.
+- `test_opendrift.ipynb` -- OpenDrift particle-tracking test.
 
 ## Validation
 
